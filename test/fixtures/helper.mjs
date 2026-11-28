@@ -32,7 +32,7 @@ export async function createFixtureHelper(root, options = {}) {
     await writeFile(path.join(dependency, 'package.json'), JSON.stringify({ name }));
   }
   await writeFile(path.join(directory, 'codex-cloud.mjs'), `
-import { appendFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 const args = process.argv.slice(2);
 const root = new URL('../../', import.meta.url);
@@ -49,11 +49,12 @@ if (args[0] === 'up') {
   await save('session.json', state);
   await mkdir(path.join(directory, '.lock'), { mode: 0o700 });
   await writeFile(path.join(directory, '.lock/pid'), String(process.pid), { mode: 0o600 });
-  if (fixture.mode === 'allocation-failed') {
+  if (fixture.mode === 'allocation-failed' || fixture.mode === 'journal-inaccessible') {
     state.vms = [{ index: 1, scratch: fixture.scratchDirectory, allocationPending: true }];
     await save('session.json', state);
     await writeFile(path.join(directory, 'client_key'), fixture.privateKey, { mode: 0o600 });
     await rm(path.join(directory, '.lock'), { recursive: true });
+    if (fixture.mode === 'journal-inaccessible') await chmod(path.join(directory, '../record.json'), 0o640);
     throw new Error('Fixture thread/start failed before assigning an identity');
   }
   if (fixture.mode === 'wait') {

@@ -252,23 +252,27 @@ export function createLifecycle(options: CloudsshOptions): Lifecycle {
       const record: SandboxRecord = { version: 1, id: randomBytes(16).toString('hex'), key: input.key, labels, env, createdAt: Date.now(), timeoutMs, phase: 'creating', keepAlive };
       await mkdir(directory(record.id), { mode: 0o700 });
       await save(record);
-      const release = await acquire(record.id);
       try {
-        const args = [...helperCredentials(), '--count', '1', '--agent-deadline', String(record.createdAt + timeoutMs), '--model', options.model ?? 'gpt-6-luna'];
-        if (options.allowCredits === true) args.push('--allow-credits');
-        const output = await invoke(record.id, 'up', args, outputSchema, input.signal);
-        const saved = readySessionSchema.safeParse(await session(record.id));
-        if (output.phase !== 'ready' || output.vms.length !== 1 || !output.vms[0]?.ready || output.vms[0].offline || !saved.success || Date.parse(saved.data.vms[0].agentDeadline) !== record.createdAt + timeoutMs) throw failure('Helper did not confirm one ready pinned VM with the requested access deadline', 'outcome_unknown', record.id);
-        record.phase = 'ready';
-        await save(record);
-        if (keepAlive) await maintenance.start(record.id);
-        return record;
+        const release = await acquire(record.id);
+        try {
+          const args = [...helperCredentials(), '--count', '1', '--agent-deadline', String(record.createdAt + timeoutMs), '--model', options.model ?? 'gpt-6-luna'];
+          if (options.allowCredits === true) args.push('--allow-credits');
+          const output = await invoke(record.id, 'up', args, outputSchema, input.signal);
+          const saved = readySessionSchema.safeParse(await session(record.id));
+          if (output.phase !== 'ready' || output.vms.length !== 1 || !output.vms[0]?.ready || output.vms[0].offline || !saved.success || Date.parse(saved.data.vms[0].agentDeadline) !== record.createdAt + timeoutMs) throw failure('Helper did not confirm one ready pinned VM with the requested access deadline', 'outcome_unknown', record.id);
+          record.phase = 'ready';
+          await save(record);
+          if (keepAlive) await maintenance.start(record.id);
+          return record;
+        } catch (cause) {
+          const current = await get(record.id);
+          await save({ ...current, phase: 'failed' });
+          throw cause;
+        } finally { await release(); }
       } catch (cause) {
-        const current = await get(record.id);
-        await save({ ...current, phase: 'failed' });
-        if (cause instanceof SandboxError) throw cause;
+        if (cause instanceof SandboxError && cause.sandboxId === record.id) throw cause;
         throw failure('Creation failed; retained its ID for inspection and destruction', 'outcome_unknown', record.id, cause);
-      } finally { await release(); }
+      }
     },
     async resume(id, input) {
       const timeoutMs = accessTimeout(input.timeoutMs);
