@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { createFixtureHelper } from './fixtures/helper.mjs';
 
 const entry = fileURLToPath(new URL('../dist/raft.js', import.meta.url));
 
@@ -74,5 +75,38 @@ test('capacity distinguishes absent local limits from unknown provider availabil
   assert.equal(report.available, null);
   assert.equal(report.host, null);
   assert.equal(report.boxes, 0);
+  assert.equal(fs.existsSync(stateDirectory), false);
+});
+
+test('failed provisioning reports the retained box only on stderr', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudssh-recovery-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const helperRoot = path.join(home, 'helper'), stateDirectory = path.join(home, 'state');
+  await createFixtureHelper(helperRoot, { mode: 'allocation-failed' });
+  const result = invoke('new', { protocol: 1, location: 'work', options: { helperRoot, stateDirectory },
+    args: { action: 'new', location: 'work', disposable: true } }, home);
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(result.stdout, '');
+  const [id] = fs.readdirSync(stateDirectory);
+  assert.ok(result.stderr.includes(`raft info work:${id}`), result.stderr);
+  assert.ok(result.stderr.includes(`raft destroy work:${id}`), result.stderr);
+  assert.match(result.stderr, /Fixture thread\/start failed/);
+});
+
+test('doctor rejects an incomplete helper install without allocating', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cloudssh-doctor-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const helperRoot = path.join(home, 'helper'), stateDirectory = path.join(home, 'state');
+  await createFixtureHelper(helperRoot);
+  const request = { protocol: 1, location: 'work', options: { helperRoot, stateDirectory },
+    args: { action: 'doctor', location: 'work' } };
+  const healthy = invoke('doctor', request, home);
+  assert.equal(healthy.status, 0, healthy.stderr);
+  assert.equal(JSON.parse(healthy.stdout).status, 'configured');
+  fs.unlinkSync(path.join(helperRoot, 'tunnel/node_modules/ws/package.json'));
+  const incomplete = invoke('doctor', request, home);
+  assert.equal(incomplete.status, 1, incomplete.stderr);
+  assert.equal(incomplete.stdout, '');
+  assert.match(incomplete.stderr, /WorkSSH dependencies unavailable.*npm --prefix tunnel ci/);
   assert.equal(fs.existsSync(stateDirectory), false);
 });

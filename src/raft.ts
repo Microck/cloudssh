@@ -1,9 +1,10 @@
 #!/usr/bin/env node
+import { constants } from 'node:fs';
 import { access, lstat, mkdtemp, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { z } from 'zod';
-import { createSandbox } from '@opencoredev/sandbox-sdk';
+import { createSandbox, SandboxError } from '@opencoredev/sandbox-sdk';
 import { cloudssh } from './index.js';
 import { createLifecycle } from './lifecycle.js';
 import { cloudsshOptionsSchema } from './contracts.js';
@@ -133,6 +134,22 @@ function environment(request: Request): Environment {
   return { options, provider, lifecycle, expected, qualified, jobsDirectory, records, record, probe };
 }
 
+async function checkHelperInstall(helperRoot: string) {
+  await Promise.all([
+    access(join(helperRoot, 'tunnel/src/codex-cloud.mjs'), constants.R_OK),
+    access(join(helperRoot, 'tunnel/src/proxy.mjs'), constants.R_OK),
+  ]);
+  try {
+    await Promise.all([
+      access(join(helperRoot, 'relay/node_modules/.bin/wrangler'), constants.X_OK),
+      ...['ws', 'https-proxy-agent', 'ssh2'].map(dependency =>
+        access(join(helperRoot, 'tunnel/node_modules', dependency, 'package.json'), constants.R_OK)),
+    ]);
+  } catch (cause) {
+    throw new Error(`WorkSSH dependencies unavailable. Run npm --prefix tunnel ci and npm --prefix relay ci in ${helperRoot}. ${message(cause)}`, { cause });
+  }
+}
+
 async function report(action: Action, context: Environment, location: string) {
   const records = await context.records();
   if (action === 'capacity') {
@@ -151,11 +168,7 @@ async function report(action: Action, context: Environment, location: string) {
     }
     return failed ? 1 : 0;
   }
-  if (action === 'doctor') {
-    // Inspect paths, not credential contents; health probes never allocate a VM.
-    await access(join(context.options.helperRoot, 'tunnel/src/codex-cloud.mjs'));
-    await access(join(context.options.helperRoot, 'tunnel/src/proxy.mjs'));
-  }
+  if (action === 'doctor') await checkHelperInstall(context.options.helperRoot);
   let unhealthy = false;
   for (const record of records) {
     const observed = await context.probe(record);
@@ -309,6 +322,13 @@ async function main() {
   const timeout = z.number().int().positive().max(2_147_483_647).parse(request.options.operationTimeoutMs ?? 600_000);
   const deadline = action === 'ssh' ? undefined : setTimeout(() => cancel(124), timeout);
   try { return await dispatch(action, request, controller.signal); }
+  catch (cause) {
+    if (action === 'new' && cause instanceof SandboxError && cause.sandboxId) {
+      const box = `${request.location}:${cause.sandboxId}`;
+      process.stderr.write(`Retained box ${box}. Use raft info ${box} or raft destroy ${box} before retrying.\n`);
+    }
+    throw cause;
+  }
   finally {
     clearTimeout(deadline); process.off('SIGINT', interrupt); process.off('SIGTERM', terminate);
     if (cancelled !== undefined) process.exitCode = cancelled;

@@ -75,6 +75,19 @@ test('failed allocation intents without an assigned identity can finish confirme
   await assert.rejects(access(path.join(lifecycle.sessionDirectory(id), 'client_key')), { code: 'ENOENT' });
 });
 
+test('failure still reports the sandbox ID when its journal cannot be updated', async (t) => {
+  const { lifecycle } = await setup(t, 'journal-inaccessible');
+  let id;
+  await assert.rejects(lifecycle.create({ labels: {} }), cause => {
+    id = cause.sandboxId;
+    return cause.code === 'outcome_unknown' && /^[a-f0-9]{32}$/.test(id);
+  });
+  await chmod(path.join(lifecycle.sessionDirectory(id), '../record.json'), 0o600);
+  assert.equal((await lifecycle.get(id)).phase, 'creating');
+  await lifecycle.destroy(id);
+  assert.equal((await lifecycle.get(id)).phase, 'deleted');
+});
+
 test('an assigned thread or runtime still needs offline evidence even when other cleanup flags are complete', async (t) => {
   const { lifecycle } = await setup(t);
   for (const identity of [{ threadId: 'unconfirmed-thread' }, { runtimeId: 'unconfirmed-runtime' }]) {
