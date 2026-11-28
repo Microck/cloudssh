@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
@@ -23,6 +23,14 @@ export async function createFixtureHelper(root, options = {}) {
     mode: options.mode ?? 'ready',
   };
   await writeFile(path.join(root, 'fixture.json'), JSON.stringify(fixture), { mode: 0o600 });
+  const relayBin = path.join(root, 'relay/node_modules/.bin');
+  await mkdir(relayBin, { recursive: true });
+  await symlink(process.execPath, path.join(relayBin, 'wrangler'));
+  for (const name of ['ws', 'https-proxy-agent', 'ssh2']) {
+    const dependency = path.join(root, 'tunnel/node_modules', name);
+    await mkdir(dependency, { recursive: true });
+    await writeFile(path.join(dependency, 'package.json'), JSON.stringify({ name }));
+  }
   await writeFile(path.join(directory, 'codex-cloud.mjs'), `
 import { appendFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
