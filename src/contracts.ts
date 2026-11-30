@@ -75,7 +75,7 @@ export interface CloudsshNative {
 }
 
 export interface Lifecycle {
-  create(input: CreateInput): Promise<SandboxRecord>;
+  create(input: CreateInput, onRecorded?: (id: string) => void): Promise<SandboxRecord>;
   resume(id: string, input: ReconnectInput): Promise<SandboxRecord>;
   get(id: string): Promise<SandboxRecord>;
   list(): Promise<SandboxRecord[]>;

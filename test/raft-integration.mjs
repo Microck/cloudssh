@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { access, chmod, link, lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,13 +13,13 @@ const executable = process.env.RAFT_TEST_CLI ?? 'raft';
 const entry = fileURLToPath(new URL('../dist/raft.js', import.meta.url));
 const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
 
-async function setup(t) {
+async function setup(t, mode) {
   const root = await mkdtemp(join(tmpdir(), 'cloudssh-raft-integration-'));
   const home = join(root, 'home');
   await mkdir(home, { mode: 0o700 });
   const server = await startSshd({ directory: join(root, 'sshd') });
   const options = { helperRoot: join(root, 'helper'), stateDirectory: join(root, 'state') };
-  await createFixtureHelper(options.helperRoot, { ...server, scratchDirectory: join(root, 'scratch') });
+  await createFixtureHelper(options.helperRoot, { ...server, mode, scratchDirectory: join(root, 'scratch') });
   const env = { ...process.env, HOME: home, XDG_CACHE_HOME: join(home, 'cache'), RAFT_NO_UPDATE_CHECK: '1' };
   let handle;
   async function command(args, expected = 0, input = '', pty = false) {
@@ -55,6 +55,57 @@ async function setup(t) {
     return handle;
   }, destroyed: () => { handle = undefined; } };
 }
+
+test('default-location run filters Git files, streams output, pulls after failure and destroys the VM', { timeout: 35_000 }, async t => {
+  const { root, command, options } = await setup(t);
+  await command(['config', 'set', 'location', 'openai']);
+  const checkout = join(root, 'checkout'), remote = join(root, 'project'), results = join(root, 'results');
+  await mkdir(checkout);
+  execFileSync('git', ['init', '-q', checkout]);
+  await writeFile(join(checkout, '.gitignore'), 'ignored\n');
+  await writeFile(join(checkout, 'keep'), 'input\n');
+  await writeFile(join(checkout, 'ignored'), 'private\n');
+  const run = await command([
+    'run', '--timeout', '12', '--push', checkout, '--cwd', remote,
+    '--pull', join(remote, 'artifacts'), results, '--', 'sh', '-c',
+    'test -f keep && test ! -e ignored && test ! -e .git || exit 9; mkdir artifacts; cat >artifacts/stdin; printf stdout; printf stderr >&2; exit 7',
+  ], 7, 'from stdin\n');
+  assert.equal(run.stdout, 'stdout');
+  assert.match(run.stderr, /stderr/);
+  assert.equal(await readFile(join(results, 'stdin'), 'utf8'), 'from stdin\n');
+  const handle = /allocated openai:([a-f0-9]{32})/.exec(run.stderr)?.[1];
+  assert.ok(handle);
+  const record = JSON.parse(await readFile(join(options.stateDirectory, handle, 'record.json')));
+  assert.equal(record.phase, 'deleted');
+  assert.equal(record.keepAlive, false);
+  assert.equal((await command(['list', '--location', 'openai'])).stdout, '');
+});
+
+test('run times out and destroys its task-owned VM', { timeout: 25_000 }, async t => {
+  const { root, command, options } = await setup(t);
+  const result = await command([
+    'run', '--location', 'openai', '--timeout', '5', '--cwd', root,
+    '--', 'sh', '-c', 'echo running; sleep 20',
+  ], 124);
+  assert.match(result.stdout, /running/);
+  const handle = /allocated openai:([a-f0-9]{32})/.exec(result.stderr)?.[1];
+  assert.ok(handle);
+  const record = JSON.parse(await readFile(join(options.stateDirectory, handle, 'record.json')));
+  assert.equal(record.phase, 'deleted');
+});
+
+test('run cleans up a failed creation and reports an unconfirmed destruction', { timeout: 30_000 }, async t => {
+  const failed = await setup(t, 'allocation-failed');
+  const failure = await failed.command(['run', '--location', 'openai', '--cwd', failed.root, '--', 'true'], 1);
+  const failedId = /allocated openai:([a-f0-9]{32})/.exec(failure.stderr)?.[1];
+  assert.ok(failedId);
+  assert.equal(JSON.parse(await readFile(join(failed.options.stateDirectory, failedId, 'record.json'))).phase, 'deleted');
+
+  const incomplete = await setup(t, 'unconfirmed');
+  const retained = await incomplete.command(['run', '--location', 'openai', '--cwd', incomplete.root, '--', 'true'], 1);
+  assert.match(retained.stderr, /cleanup failed for openai:[a-f0-9]{32}/);
+  assert.match(retained.stderr, /Use raft destroy openai:[a-f0-9]{32}/);
+});
 
 test('actual Raft supports host reports, terminal SSH, safe trees and retained detached jobs', { timeout: 90_000 }, async t => {
   const { root, command, create, destroyed } = await setup(t);

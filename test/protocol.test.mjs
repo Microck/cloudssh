@@ -24,6 +24,7 @@ test('protocol handshake works without credentials or configured helper and make
   const result = invoke('describe', { protocol: 1, location: 'work', options: {}, args: {} }, home);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(JSON.parse(result.stdout).protocol, 1);
+  assert.ok(JSON.parse(result.stdout).commands.includes('run'));
   assert.deepEqual(fs.readdirSync(home), []);
 });
 
@@ -34,7 +35,8 @@ test('unsupported actions and unsafe creation flags fail before touching provide
   const options = { helperRoot: path.join(home, 'not-installed'), stateDirectory };
   const rows = [
     ['stop', { box: `work:${'a'.repeat(32)}` }],
-    ['run', { command: ['true'] }],
+    ['run', { ttl: 720, timeout: 600, disposable: true, command: [], pull: [] }],
+    ['run', { ttl: 720, timeout: 600, disposable: true, command: ['true'], pull: [], cpu: 4 }],
     ['new', { ttl: 600, disposable: false }],
     ['new', { ttl: 600, disposable: true, cpu: 4 }],
     ['new', { ttl: 600, disposable: true, memory: '16GiB' }],

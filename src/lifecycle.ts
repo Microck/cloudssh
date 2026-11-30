@@ -238,7 +238,7 @@ export function createLifecycle(options: CloudsshOptions): Lifecycle {
   const maintenance = createKeepAlive(options, { get, identity });
 
   return {
-    async create(input: CreateInput) {
+    async create(input: CreateInput, onRecorded) {
       if (input.signal?.aborted) throw failure('Create was aborted before state was written', 'aborted');
       if (input.size !== undefined || input.from !== undefined || input.ports !== undefined || input.idleTimeoutMs !== undefined || (input.network !== undefined && input.network !== 'all')) throw failure('CloudSSH does not support resizing, snapshots, ports, idle expiry or restrictive network policy', 'unsupported');
       const timeoutMs = accessTimeout(input.timeoutMs ?? 600_000);
@@ -252,6 +252,7 @@ export function createLifecycle(options: CloudsshOptions): Lifecycle {
       const record: SandboxRecord = { version: 1, id: randomBytes(16).toString('hex'), key: input.key, labels, env, createdAt: Date.now(), timeoutMs, phase: 'creating', keepAlive };
       await mkdir(directory(record.id), { mode: 0o700 });
       await save(record);
+      onRecorded?.(record.id);
       try {
         const release = await acquire(record.id);
         try {
