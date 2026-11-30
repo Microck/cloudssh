@@ -148,7 +148,17 @@ raft download "$box" /workspace/input.txt ./output.txt
 raft destroy "$box"
 ```
 
-The plugin supports `new`, `resume`, `list`, `info`, `ssh`, `exec`, `upload`, `download`, `logs`, `status`, `cancel`, `usage`, `capacity`, `doctor`, `gc`, and `destroy`. Notes are stored as labels. Every operation checks SDK and Raft location ownership before connecting or deleting. Removing registration does not remove its cloud resources.
+The plugin supports `new`, `run`, `resume`, `list`, `info`, `ssh`, `exec`, `upload`, `download`, `logs`, `status`, `cancel`, `usage`, `capacity`, `doctor`, `gc`, and `destroy`. Notes are stored as labels. Every operation checks SDK and Raft location ownership before connecting or deleting. Removing registration does not remove its cloud resources.
+
+Run a one-shot job from a Git working tree:
+
+```sh
+raft run --location cloudssh --timeout 600 --push . \
+  --pull /workspace/results ./results -- \
+  sh -c 'mkdir -p /workspace/results && pwd > /workspace/results/cwd.txt'
+```
+
+`--push` copies tracked and unignored files to `/workspace/project`. `--push-all` includes the whole tree, including ignored files. With an upload, `--cwd` selects its destination and the command's working directory. Pulls require new local directories and are attempted after nonzero command exits. Run creates a temporary VM with keepalive disabled and explicitly destroys it. If a timeout or interruption prevents confirmed deletion, use the printed handle with `raft destroy`.
 
 `raft ssh "$box"` opens a real interactive shell and restores the controller terminal when it exits. The upstream SSH server does not apply terminal resize requests, so remote resizing is not guaranteed. Foreground `exec` accepts UTF-8 stdin up to 16 MiB; shell input and output are terminal byte streams.
 
@@ -172,7 +182,7 @@ Capacity reports no configured local VM-count limit and unknown provider capacit
 
 Detached jobs close stdin, survive SSH disconnection, and terminate by the shorter of their command deadline and the sandbox's declared lifetime. They retain the first 1 MiB of combined output and report dropped bytes. Querying status/logs caches results privately on the controller. Destruction cancels and collects jobs before revoking the VM, and cached terminal records remain available for seven days. Unexpected platform reclaim can lose output not yet collected; transport failures never imply successful completion. A failed pre-deletion collection is reported even if cloud deletion succeeds.
 
-Recursive transfers require a real source directory, an absent destination and an existing destination parent. They preserve executable modes, empty directories, internal hardlinks and safe relative symlinks. Traversal, escaping links and special files are rejected; a failed transfer leaves no partially published destination. Explicit sizing, persistent stop, snapshots, forwarding and `raft run` are still refused. `raft resume "$box" --ttl 28800` restores bounded SSH access on the same VM; it does not resume a paused VM or restore process memory.
+Recursive transfers require a real source directory, an absent destination and an existing destination parent. They preserve executable modes, empty directories, internal hardlinks and safe relative symlinks. Traversal, escaping links and special files are rejected; a failed transfer leaves no partially published destination. Explicit sizing, persistent stop, snapshots, and forwarding are unavailable. `raft resume "$box" --ttl 28800` restores bounded SSH access on the same VM.
 
 `raft --json` remains Raft's output wrapper. The plugin emits normal bytes rather than nested JSON event envelopes. Missing or unsupported capabilities fail before the action runs.
 

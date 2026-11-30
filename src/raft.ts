@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 import { constants } from 'node:fs';
-import { access, lstat, mkdtemp, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { access, lstat, mkdtemp, open, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { basename, dirname, join, posix, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { z } from 'zod';
 import { createSandbox, SandboxError } from '@opencoredev/sandbox-sdk';
 import { cloudssh } from './index.js';
 import { createLifecycle } from './lifecycle.js';
 import { cloudsshOptionsSchema } from './contracts.js';
-import { hostOperations } from './host.js';
+import { hostOperations, stageUpload } from './host.js';
 import { jobOperations, retainedStatus, retainedLogs } from './jobs.js';
 import type { Labels } from '@opencoredev/sandbox-sdk/provider';
 import type { SandboxRecord, Lifecycle, CloudsshOptions } from './contracts.js';
@@ -16,7 +16,7 @@ import type { CloudsshProvider } from './index.js';
 import type { GuestUsage } from './host.js';
 import type { JobStatus } from './jobs.js';
 
-const commands = ['new', 'resume', 'list', 'info', 'exec', 'ssh', 'upload', 'download', 'logs', 'status', 'cancel', 'usage', 'capacity', 'doctor', 'gc', 'destroy'] as const;
+const commands = ['new', 'run', 'resume', 'list', 'info', 'exec', 'ssh', 'upload', 'download', 'logs', 'status', 'cancel', 'usage', 'capacity', 'doctor', 'gc', 'destroy'] as const;
 const actionSchema = z.enum(commands);
 const requestSchema = z.object({
   protocol: z.literal(1), location: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/),
@@ -25,6 +25,15 @@ const requestSchema = z.object({
 const idSchema = z.string().regex(/^[a-f0-9]{32}$/);
 const argument = z.string().refine((value) => !value.includes('\0'), 'NUL is not permitted');
 const pathSchema = argument.refine((value) => value.startsWith('/') && !value.endsWith('/') && !value.split('/').includes('..'), 'Expected an absolute POSIX path without ..');
+const runPath = argument.refine(value => value.startsWith('/') && !value.split('/').includes('..'), 'Expected an absolute POSIX path without ..').transform(value => posix.resolve(value));
+const runTimeout = z.number().int().positive().max(2_592_000 - 120);
+const maxTimerMs = 2_147_483_647;
+const missingPath = z.object({ code: z.literal('ENOENT') });
+const runArguments = z.object({
+  ttl: z.number().int().min(60).max(2_592_000), timeout: runTimeout,
+  command: z.array(argument), push: argument.nullish(), push_all: argument.nullish(),
+  cwd: runPath.nullish(), pull: z.array(z.tuple([runPath, argument])),
+});
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 const terminalStates = { completed: true, cancelled: true, interrupted: true, failed: true } satisfies Partial<Record<JobStatus['state'], true>>;
 type Request = z.infer<typeof requestSchema>;
@@ -35,6 +44,7 @@ function validate(action: Action, request: Request) {
   if (args.action !== action || args.location !== location) throw new Error('Action or location mismatch');
   const allowed = {
     new: ['ttl', 'disposable', 'purpose', 'owner', 'next'], resume: ['ttl'], list: [], info: [], destroy: [],
+    run: ['ttl', 'timeout', 'disposable', 'purpose', 'owner', 'next', 'command', 'push', 'push_all', 'cwd', 'pull'],
     exec: ['command', 'detach'], ssh: [], usage: [], capacity: ['json'], doctor: [], gc: [],
     logs: ['job'], status: ['job'], cancel: ['job'],
     upload: ['source', 'destination', 'recursive'], download: ['source', 'destination', 'recursive'],
@@ -43,6 +53,7 @@ function validate(action: Action, request: Request) {
     if (!['action', 'location', 'box', 'json_output', ...allowed].includes(key) && value !== null && value !== false) throw new Error(`Unsupported argument: ${key}`);
   }
   if (action === 'new' && args.disposable !== true) throw new Error('new requires --disposable; VM pause and persistent stop are not supported');
+  if (action === 'run' && args.disposable !== true) throw new Error('run requires a disposable VM');
   if (action === 'ssh' && args.json_output) throw new Error('Interactive SSH does not support global JSON output');
 }
 
@@ -87,6 +98,24 @@ async function stdin(signal: AbortSignal) {
     }
     return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
   } finally { signal.removeEventListener('abort', abort); }
+}
+
+async function foregroundExec(provider: CloudsshProvider, id: string, argv: string[], cwd: string, timeoutMs: number, signal: AbortSignal) {
+  const input = await stdin(signal);
+  const result = await provider.exec(id, {
+    command: argv.map(quote).join(' '), cwd, env: {}, stdin: input, timeoutMs, signal, streaming: true,
+    onChunk(chunk) { process[chunk.stream].write(chunk.text); },
+  });
+  return result.timedOut ? 124 : result.exitCode ?? 137;
+}
+
+function creationLabels(args: Request['args'], expected: Labels) {
+  const labels = { ...expected };
+  for (const key of ['purpose', 'owner', 'next']) {
+    const value = args[key];
+    if (value !== null && value !== undefined) labels[`raft.${key}`] = z.string().parse(value);
+  }
+  return labels;
 }
 
 interface ProbeResult {
@@ -234,11 +263,7 @@ async function operate(action: Action, request: Request, context: Environment, s
         process.stdout.write(`${id}\n`);
         return 0;
       }
-      const input = await stdin(signal);
-      const result = await context.provider.exec(record.id, { command: argv.map(quote).join(' '), cwd: '/workspace', env: {}, stdin: input,
-        timeoutMs: context.options.operationTimeoutMs ?? 600_000, signal, streaming: true,
-        onChunk(chunk) { process[chunk.stream].write(chunk.text); } });
-      return result.timedOut ? 124 : result.exitCode ?? 137;
+      return await foregroundExec(context.provider, record.id, argv, '/workspace', context.options.operationTimeoutMs ?? 600_000, signal);
     }
     const source = argument.parse(args.source), destination = argument.parse(args.destination);
     if (args.recursive) {
@@ -260,15 +285,93 @@ async function operate(action: Action, request: Request, context: Environment, s
   } finally { await context.provider.close(record.id); }
 }
 
+async function pullDestinations(pull: z.infer<typeof runArguments>['pull']) {
+  const destinations = new Set<string>();
+  return Promise.all(pull.map(async ([guestPath, path]) => {
+    const absolute = resolve(path);
+    const target = join(await realpath(dirname(absolute)), basename(absolute));
+    const existing = await lstat(target).catch((cause) => {
+      if (!missingPath.safeParse(cause).success) throw cause;
+    });
+    if (existing || destinations.has(target)) throw new Error(`Each pull destination must be a new path: ${target}`);
+    destinations.add(target);
+    return [guestPath, target] as const;
+  }));
+}
+
+async function collectRunArtifacts(host: ReturnType<typeof hostOperations>, pulls: Awaited<ReturnType<typeof pullDestinations>>, signal: AbortSignal) {
+  let failed = false;
+  for (const [guestPath, target] of pulls) {
+    if (signal.aborted) break;
+    try { await host.downloadTree(guestPath, target); }
+    catch (cause) {
+      process.stderr.write(`raft run: could not collect ${guestPath}: ${message(cause)}\n`);
+      failed = true;
+    }
+  }
+  return failed;
+}
+
+async function destroyRun(context: Environment, id: string | undefined) {
+  if (!id) return false;
+  const handle = context.qualified(id);
+  try {
+    await context.provider.destroy(id);
+    process.stderr.write(`raft run: cleanup confirmed for ${handle}\n`);
+  }
+  catch (cause) {
+    process.stderr.write(`raft run: cleanup failed for ${handle}: ${message(cause)}. Use raft destroy ${handle}\n`);
+    return true;
+  }
+  return false;
+}
+
+async function run(request: Request, context: Environment, signal: AbortSignal) {
+  const args = runArguments.parse(request.args);
+  const argv = args.command[0] === '--' ? args.command.slice(1) : args.command;
+  if (!argv.length || args.push && args.push_all) throw new Error('Expected a command and at most one upload source');
+  const source = args.push ?? args.push_all;
+  const cwd = args.cwd ?? (source ? '/workspace/project' : '/workspace');
+  const pulls = await pullDestinations(args.pull);
+  const labels = creationLabels(request.args, context.expected);
+  labels['cloudssh.keepAlive'] = 'false';
+  const staged = source ? await stageUpload(await realpath(source), signal, Boolean(args.push)) : undefined;
+  let id: string | undefined;
+  let status = 1;
+  const warn = () => {
+    if (id) process.stderr.write(`raft run: if cleanup is unconfirmed, use raft destroy ${context.qualified(id)}\n`);
+  };
+  signal.addEventListener('abort', warn, { once: true });
+  try {
+    const record = await context.lifecycle.create({ labels, timeoutMs: args.ttl * 1000, signal }, recorded => {
+      id = recorded;
+      process.stderr.write(`raft run: allocated ${context.qualified(recorded)}\n`);
+      signal.throwIfAborted();
+    });
+    const host = hostOperations(await context.provider.guest(record.id), signal);
+    if (staged) await host.uploadArchive(staged.archive, cwd);
+    // The SSH transport also schedules a timer 5 seconds beyond this bound.
+    status = await foregroundExec(context.provider, record.id, argv, cwd, Math.min(args.timeout * 1000, maxTimerMs - 5000), signal);
+    if (await collectRunArtifacts(host, pulls, signal)) status ||= 1;
+  } finally {
+    const dispose = staged?.dispose().catch((cause) => {
+      process.stderr.write(`raft run: could not remove upload archive: ${message(cause)}\n`);
+      return true;
+    });
+    try {
+      const failures = await Promise.all([destroyRun(context, id), dispose]);
+      if (failures.some(Boolean)) status ||= 1;
+    } finally { signal.removeEventListener('abort', warn); }
+  }
+  return status;
+}
+
 async function dispatch(action: Action, request: Request, signal: AbortSignal) {
   const context = environment(request);
   if (['capacity', 'doctor', 'gc', 'list'].includes(action)) return report(action, context, request.location);
+  if (action === 'run') return run(request, context, signal);
   if (action === 'new') {
-    const labels = { ...context.expected };
-    for (const key of ['purpose', 'owner', 'next']) {
-      const value = request.args[key];
-      if (value !== null && value !== undefined) labels[`raft.${key}`] = z.string().parse(value);
-    }
+    const labels = creationLabels(request.args, context.expected);
     const ttl = z.number().int().min(60).max(2_592_000).parse(request.args.ttl ?? 600);
     const box = await createSandbox(context.provider, { labels, timeoutMs: ttl * 1000, signal });
     await box.close();
@@ -300,7 +403,7 @@ async function manageKeepAlive() {
 
 async function main() {
   if (process.argv.includes('--help')) {
-    process.stdout.write('CloudSSH Raft protocol 1 plugin. Register: raft plugin add cloudssh -- node /absolute/path/to/dist/raft.js\nHost operations: SSH, exec/detached jobs, transfers, health, usage, capacity and explicit expired-session gc.\nKeepalive: cloudssh-raft keepalive LOCATION:ID --options /private/options.json [--enable|--disable]. See README.md.\n');
+    process.stdout.write('CloudSSH Raft protocol 1 plugin. Register: raft plugin add cloudssh -- node /absolute/path/to/dist/raft.js\nHost operations: one-shot run, SSH, exec/detached jobs, transfers, health, usage, capacity and explicit expired-session gc.\nKeepalive: cloudssh-raft keepalive LOCATION:ID --options /private/options.json [--enable|--disable]. See README.md.\n');
     return 0;
   }
   if (process.argv[2] === 'keepalive') return manageKeepAlive();
@@ -319,8 +422,10 @@ async function main() {
   };
   const interrupt = () => cancel(130), terminate = () => cancel(143);
   process.on('SIGINT', interrupt); process.on('SIGTERM', terminate);
-  const timeout = z.number().int().positive().max(2_147_483_647).parse(request.options.operationTimeoutMs ?? 600_000);
-  const deadline = action === 'ssh' ? undefined : setTimeout(() => cancel(124), timeout);
+  const timeout = action === 'run'
+    ? runTimeout.parse(request.args.timeout) * 1000
+    : z.number().int().positive().max(maxTimerMs).parse(request.options.operationTimeoutMs ?? 600_000);
+  const deadline = action === 'ssh' || timeout > maxTimerMs ? undefined : setTimeout(() => cancel(124), timeout);
   try { return await dispatch(action, request, controller.signal); }
   catch (cause) {
     if (action === 'new' && cause instanceof SandboxError && cause.sandboxId) {

@@ -6,6 +6,7 @@ import os
 from pathlib import Path, PurePosixPath
 import shutil
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -34,14 +35,35 @@ def safe_member(member, destination):
     return filtered
 
 
-def pack_directory(source, stream):
+def git_selection(root):
+    def git(*args):
+        return subprocess.check_output(["git", "-C", root, *args])
+
+    if git("rev-parse", "--is-inside-work-tree").strip() != b"true":
+        raise ValueError("--push requires a Git working tree")
+    if any(entry.startswith(b"160000 ") for entry in git("ls-files", "--stage", "-z", "--", ".").split(b"\0")):
+        raise ValueError("--push does not copy submodules")
+    selected = {"."}
+    for entry in git("ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ".").split(b"\0"):
+        if entry:
+            path = PurePosixPath(os.fsdecode(entry))
+            if ".git" not in path.parts:
+                selected.add(str(path))
+                selected.update(map(str, path.parents))
+    return selected
+
+
+def pack_directory(source, stream, git_only=False):
     root = Path(source)
     if not stat.S_ISDIR(root.lstat().st_mode):
         raise ValueError("Recursive transfer source must be a real directory")
     root = root.resolve(strict=True)
+    selected = git_selection(root) if git_only else None
     seen = {}
     with tarfile.open(fileobj=stream, mode="w|", format=tarfile.PAX_FORMAT) as archive:
         def add(parent, entry, name):
+            if selected is not None and str(PurePosixPath(name)) not in selected:
+                return
             descriptor = os.open(entry, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
             try:
                 info = os.fstat(descriptor)
@@ -188,7 +210,7 @@ def usage():
 def main():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest='operation', required=True)
-    pack = sub.add_parser('pack'); pack.add_argument('source')
+    pack = sub.add_parser('pack'); pack.add_argument('source'); pack.add_argument('--git', action='store_true')
     unpack = sub.add_parser('unpack'); unpack.add_argument('destination')
     prepare = sub.add_parser('prepare'); prepare.add_argument('directory')
     packed = sub.add_parser('pack-file'); packed.add_argument('source'); packed.add_argument('archive')
@@ -197,7 +219,7 @@ def main():
     sub.add_parser('usage')
     args = parser.parse_args()
     if args.operation == 'pack':
-        pack_directory(args.source, sys.stdout.buffer)
+        pack_directory(args.source, sys.stdout.buffer, args.git)
     elif args.operation == 'unpack':
         unpack_directory(sys.stdin.buffer, args.destination)
     elif args.operation == 'unpack-chunks':
